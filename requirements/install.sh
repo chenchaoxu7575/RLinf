@@ -1665,7 +1665,7 @@ sglang_torch_version() {
 vllm_torch_version() {
     case "$1" in
         0.8.5)  echo "2.6.0" ;;
-        0.34.0) echo "2.14.0" ;;
+        0.36.0) echo "2.14.0" ;;
         *)      echo "-" ;;
     esac
 }
@@ -1684,9 +1684,9 @@ engine_uses_mcore018_stack() {
     [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.0" ] || [ "$torch_ver" = "2.14.1" ]
 }
 
-# vLLM 0.34.0 server mode supports FSDP actors only and needs no Megatron stack.
-is_agentic_vllm_034() {
-    [ "$TARGET" = "agentic" ] && [ "$(effective_engine):$(effective_engine_version)" = "vllm:0.34.0" ]
+# vLLM 0.36.0 server mode supports FSDP actors only and needs no Megatron stack.
+is_agentic_vllm_036() {
+    [ "$TARGET" = "agentic" ] && [ "$(effective_engine):$(effective_engine_version)" = "vllm:0.36.0" ]
 }
 
 agentic_cuda_line() {
@@ -1876,9 +1876,9 @@ apply_torch_override() {
     fi
     if torch_needs_setuptools77 "$_eff_torch" \
         && [[ ! " ${ENV_OVERRIDE_REPLACEMENTS[*]} " =~ " setuptools" ]]; then
-        if is_agentic_vllm_034; then
-            # vLLM needs torchcodec>=0.14 and setuptools<81. nvidia-modelopt needs setuptools>=80.
-            _torchcodec_spec="torchcodec>=0.14"
+        if is_agentic_vllm_036; then
+            # vLLM needs torchcodec>=0.16 and setuptools<81. nvidia-modelopt needs setuptools>=80.
+            _torchcodec_spec="torchcodec>=0.16"
             ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=80,<81.0.0")
         else
             # torch 2.14 requires setuptools>=77.0.3, above the project-wide
@@ -5202,7 +5202,7 @@ install_agentic() {
         bash $SCRIPT_DIR/sys_deps.sh "$PLATFORM"
     fi
 
-    if ! is_agentic_vllm_034; then
+    if ! is_agentic_vllm_036; then
         # Megatron-LM
         # Use MEGATRON_PATH as the checkout location if set (shared, cloned on first use);
         # otherwise clone into the venv.

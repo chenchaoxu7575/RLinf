@@ -1,5 +1,5 @@
 # Search-R1 (GRPO) on Qwen2.5-3B-Instruct with FSDP2, async runner, session server,
-# and vLLM 0.34.0 server backend (WTE NCCL weight sync on 8 GPUs: actor 0-3, rollout 4-7).
+# and vLLM 0.36.0 server backend (WTE NCCL weight sync on 8 GPUs: actor 0-3, rollout 4-7).
 # Launch from the repository root:
 #   bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_async_vllm
 

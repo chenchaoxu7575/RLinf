@@ -233,7 +233,7 @@ Search-R1 强化学习训练
 
       **启动训练（单机 8 卡 FSDP + Session Server）**
 
-      在 CUDA 13 上用 ``rlinf install agentic --engine vllm --vllm 0.34.0`` 安装 vLLM 0.34.0，按 **Qwen2.5-3B** 标签页的下载步骤准备模型与数据。
+      在 CUDA 13 上用 ``rlinf install agentic --engine vllm --vllm 0.36.0`` 安装 vLLM 0.36.0，按 **Qwen2.5-3B** 标签页的下载步骤准备模型与数据。
 
       vLLM 配置 ``train_qwen2.5_fsdp_async_vllm.yaml`` 继承同目录下的 SGLang 基础配置 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``。两份配置都在 GPU 0–3 上运行 FSDP2 Actor，在 GPU 4–7 上运行 4 个推理服务。
 

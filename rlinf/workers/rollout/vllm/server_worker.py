@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
@@ -25,7 +26,6 @@ from rlinf.scheduler.manager import ConnectionManager, WorkerAddress, WorkerMana
 from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
-from rlinf.workers.rollout.utils import RankMapper
 from rlinf.workers.rollout.vllm.process import VLLMServerProcess
 
 
@@ -70,7 +70,8 @@ class VLLMServerWorker(Worker):
             and rollout.get("pause_mode") != "in_place",
             "attention_backend": cfg.attention_backend,
             "weight_transfer_config": {
-                "backend": "nccl" if self._placement.is_disaggregated else "ipc"
+                "backend": cfg.get("weight_transfer_backend")
+                or ("nccl" if self._placement.is_disaggregated else "ipc")
             },
         }
         if rollout.get("max_running_requests") is not None:
@@ -91,10 +92,8 @@ class VLLMServerWorker(Worker):
         host = "127.0.0.1"
         args = self._build_server_args()
         if self._placement.is_disaggregated and Cluster().num_nodes > 1:
-            # Worker groups register at launch, before model initialization.
-            instance = self._placement.rollout_model_instance_id(self._rank)
-            senders = RankMapper.get_rollout_instance_to_actor_rank_map(self._placement)
-            sender = WorkerAddress(self._cfg.actor.group_name, senders[instance])
+            # Rank 0 drives the upstream WTE HTTP control plane.
+            sender = WorkerAddress(self._cfg.actor.group_name, 0)
             info = WorkerManager.get_proxy().get_worker_info(sender)
             if info is None:
                 raise RuntimeError(f"No WTE sender registered for {sender.get_name()}")
@@ -196,7 +195,15 @@ class VLLMServerWorker(Worker):
         cluster: Cluster,
     ) -> None:
         """Allow disaggregated NCCL or single-node 1:1 collocated IPC."""
+        wte_backend = OmegaConf.select(
+            cfg, "rollout.vllm.weight_transfer_backend", default=None
+        ) or ("nccl" if placement.is_disaggregated else "ipc")
         if placement.is_collocated:
+            if wte_backend != "ipc":
+                raise ValueError(
+                    "Collocated vLLM placement only supports "
+                    f"rollout.vllm.weight_transfer_backend='ipc', got {wte_backend!r}."
+                )
             if (
                 cluster.num_nodes != 1
                 or placement.rollout_num_model_instances != placement.actor_world_size
@@ -216,6 +223,29 @@ class VLLMServerWorker(Worker):
                 "the current placement mode is "
                 f"{placement.placement_mode.name}."
             )
+        else:
+            if wte_backend == "ipc":
+                raise ValueError(
+                    "Disaggregated vLLM placement requires "
+                    "rollout.vllm.weight_transfer_backend in ('nccl', 'nccl_m2n'), "
+                    "got 'ipc'."
+                )
+            if (
+                wte_backend == "nccl_m2n"
+                and cfg.rollout.get("pipeline_parallel_size", 1) != 1
+            ):
+                raise ValueError(
+                    "rollout.vllm.weight_transfer_backend='nccl_m2n' requires "
+                    "rollout.pipeline_parallel_size=1."
+                )
+            if (
+                wte_backend == "nccl_m2n"
+                and os.environ.get("NCCL_CUMEM_ENABLE", "0") == "0"
+            ):
+                raise ValueError(
+                    "rollout.vllm.weight_transfer_backend='nccl_m2n' requires "
+                    "NCCL_CUMEM_ENABLE=1 (RLinf defaults NCCL_CUMEM_ENABLE to 0)."
+                )
         if cfg.rollout.get("pause_mode") == "in_place":
             get_logger().warning(
                 "With rollout.pause_mode=in_place, vLLM resumes in-flight requests "

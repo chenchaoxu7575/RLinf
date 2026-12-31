@@ -103,22 +103,6 @@ def print_multi_sglang_outputs(prompts, outputs: list[list[dict]], tokenizer):
 
 
 class RankMapper:
-    @staticmethod
-    def get_rollout_instance_to_actor_rank_map(
-        placement: ModelParallelComponentPlacement,
-    ) -> dict[int, int]:
-        """Assign one actor to each disaggregated rollout model instance.
-
-        A server receives full weights for all of its TP and PP ranks, so it
-        counts as one logical receiver.
-        """
-        rank_map = DisaggRankMapper.get_rollout_rank_to_actor_rank_map(
-            actor_world_size=placement.actor_world_size,
-            rollout_tp_size=1,
-            rollout_world_size=placement.rollout_num_model_instances,
-        )
-        return {instance: actor for (instance, _), actor in rank_map.items()}
-
     @classmethod
     def get_actor_rank_to_rollout_rank_map(
         cls,
@@ -444,8 +428,9 @@ def create_rollout_weight_syncer(
         # receive weights through vLLM's native Weight Transfer Engine
         # (disaggregated NCCL broadcast or collocated CUDA IPC).
         if backend_type == "server":
-            from rlinf.workers.rollout.vllm.wte.fsdp import WteWeightSyncer
+            from rlinf.workers.rollout.vllm.wte import WteWeightSyncer
 
+            vllm_cfg = rollout.get("vllm") or {}
             return WteWeightSyncer(
                 rollout.group_name,
                 placement,
@@ -454,6 +439,8 @@ def create_rollout_weight_syncer(
                 bucket_size=bucket_size,
                 sync_precision=sync_precision,
                 param_names=param_names,
+                backend=vllm_cfg.get("weight_transfer_backend"),
+                use_load_plan=bool(vllm_cfg.get("use_load_plan", True)),
             )
         if backend_type != "engine":
             raise ValueError(

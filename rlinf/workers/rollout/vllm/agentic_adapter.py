@@ -281,6 +281,14 @@ class VLLMSessionBackend(AgenticSessionBackend):
             raise ValueError(
                 "session_server.enable requires rollout.vllm.backend_type 'server'."
             )
+        wte_backend = OmegaConf.select(
+            cfg, "rollout.vllm.weight_transfer_backend", default=None
+        )
+        if wte_backend is not None and wte_backend not in ("ipc", "nccl", "nccl_m2n"):
+            raise ValueError(
+                "rollout.vllm.weight_transfer_backend must be one of "
+                f"('ipc', 'nccl', 'nccl_m2n'), got {wte_backend!r}."
+            )
         if cfg.actor.training_backend != "fsdp":
             raise ValueError(
                 "vLLM server training requires actor.training_backend='fsdp'."

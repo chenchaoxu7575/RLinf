@@ -48,10 +48,10 @@ Backend Support
 
    * - Capability
      - SGLang (``server``)
-     - vLLM 0.34.0 (``server``, CUDA 13)
+     - vLLM 0.36.0 (``server``, CUDA 13)
    * - **Install**
      - ``rlinf install agentic`` (includes ``sglang_router``)
-     - ``rlinf install agentic --engine vllm --vllm 0.34.0``
+     - ``rlinf install agentic --engine vllm --vllm 0.36.0``
    * - **Actor backend**
      - Megatron or FSDP
      - FSDP (``algorithm.kl_beta: 0``, ``algorithm.reinpp_kl_beta: 0``)
@@ -91,7 +91,7 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-For vLLM 0.34.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
+For vLLM 0.36.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
 
 In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
 
@@ -130,9 +130,7 @@ Each group flows through four steps:
 
 Control calls (pause, resume, and weight sync) stay off the router path: rollout workers manage generation pauses while weights transfer directly from the actor to each rollout engine.
 
-With disaggregated vLLM, RLinf assigns each rollout instance to one FSDP actor rank. Each sender broadcasts every weight bucket to all the model ranks of its assigned instances in a separate NCCL group. All FSDP ranks participate in weight gathers and error checks, including ranks without an instance.
-
-For example, with two actor ranks and three TP=2 instances, actor 0 updates instances 0 and 1 while actor 1 updates instance 2. Both TP ranks of each instance receive the same broadcast. With a single instance, only actor 0 sends.
+With disaggregated vLLM, RLinf delegates weight transfer to upstream vLLM's ``WeightTransferTrainerFactory`` while actor rank 0 drives the HTTP control plane for all rollout instances. The default ``nccl`` backend (``rollout.vllm.weight_transfer_backend``) gathers weights across FSDP ranks and broadcasts packed buckets with ``use_load_plan=true`` in a shared NCCL group; setting ``weight_transfer_backend: nccl_m2n`` transfers local FSDP shards directly from all actor ranks to all rollout ranks without all-gather (requires ``pipeline_parallel_size=1`` and ``NCCL_CUMEM_ENABLE=1``). Collocated single-node placement uses ``ipc``.
 
 .. note::
 
@@ -228,7 +226,7 @@ Multi-Node Deployment
 
 - **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
 
-- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, but each server accepts remote weight updates only from the node hosting its assigned actor rank.
+- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL/M2N servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, and each server accepts remote WTE control requests only from the node hosting actor rank 0.
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 

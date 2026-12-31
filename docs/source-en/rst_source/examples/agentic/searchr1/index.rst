@@ -233,7 +233,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **Launch (Single-Node 8×GPU FSDP + Session Server)**
 
-      On CUDA 13, install vLLM 0.34.0 with ``rlinf install agentic --engine vllm --vllm 0.34.0`` and follow the download step in the **Qwen2.5-3B** tab.
+      On CUDA 13, install vLLM 0.36.0 with ``rlinf install agentic --engine vllm --vllm 0.36.0`` and follow the download step in the **Qwen2.5-3B** tab.
 
       The vLLM config ``train_qwen2.5_fsdp_async_vllm.yaml`` inherits from the SGLang base config ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` in the same directory. Both configs place the FSDP2 actor on GPUs 0–3 and four rollout servers on GPUs 4–7.
 
