@@ -5,7 +5,7 @@ RLinf 支持将不同的生成后端接入强化学习流水线，同时支持 *
 
 .. note::
 
-   RLinf 支持 **SGLang 0.4.4 → 0.5.22**。vLLM 的 ``engine`` 模式支持 ``0.8.5 <= vLLM < 0.9.0`` 和 ``0.22.0 <= vLLM < 0.24.0`` 两个版本区间。无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
+   RLinf 支持 **SGLang 0.4.4 → 0.5.22**。vLLM 的 ``engine`` 模式支持 ``0.8.5 <= vLLM < 0.9.0`` 和 ``0.22.0 <= vLLM < 0.24.0``，``server`` 模式支持 **vLLM 0.34.0**\ （CUDA 13）。无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim 或插件。
 
 支持的引擎版本
 -------------------------
@@ -59,12 +59,15 @@ reason Docker 镜像同时提供两者：``reason``\ （SGLang，默认激活）
 
 传入不受支持的版本会立即报错并列出实际存在的版本，而不会解析出一个不可用的环境。
 
-SGLang 0.5.22 仅提供 CUDA 13 wheel（需驱动 580 及以上），同时支持 ``agentic`` 与 Qwen3-VL 具身目标：
+SGLang 0.5.22 与 vLLM 0.34.0 仅提供 CUDA 13 wheel（需驱动 580 及以上）：
 
 .. code-block:: bash
 
-   # agentic 目标（Python 3.12、torch 2.14.1 cu13、Megatron-Core 0.18、TE 2.17）
+   # SGLang 0.5.22 agentic 目标（Python 3.12、torch 2.14.1 cu13、Megatron-Core 0.18、TE 2.17）
    rlinf install agentic --sglang 0.5.22
+
+   # vLLM 0.34.0 agentic server 模式（Python 3.12、torch 2.14.0 cu13）
+   rlinf install agentic --engine vllm --vllm 0.34.0
 
    # Qwen3-VL 具身目标
    rlinf install embodied --model qwen3_vl --env libero \

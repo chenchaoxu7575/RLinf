@@ -12,5 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-"""Trainer-side weight transfer to vLLM servers."""
+"""Version-agnostic RLinf hooks and plugins for vLLM HTTP servers."""

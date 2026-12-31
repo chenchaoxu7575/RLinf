@@ -36,6 +36,12 @@ from sglang.srt.managers.scheduler import (
     run_scheduler_process as _run_scheduler_process,
 )
 
+from rlinf.hybrid_engines.weight_syncer.receiver import (
+    receive_hf_weights,
+    unpack_collocated_bucket,
+    validate_weight_diff,
+    validate_weight_init,
+)
 from rlinf.scheduler import Worker, WorkerAddress
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
@@ -53,7 +59,6 @@ from .io_struct import (
     TaskMethodInput,
     TaskMethodOutput,
 )
-from .weight_target import receive_hf_weights
 
 logger.setLevel(logging.WARNING)
 
@@ -385,20 +390,17 @@ class Scheduler(_Scheduler):
         rollout_sync_mode_collocated = (
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
-        batch_weight = []
         if rollout_sync_mode_collocated:
-            for name, handle in state_dict.items():
-                func, args = handle
-                list_args = list(args)
-                # NOTE: the key is to change device id to the current device id
-                # in case two processes have different CUDA_VISIBLE_DEVICES
-                list_args[6] = Worker.torch_platform.current_device()
-                new_weight = func(*list_args)
-                batch_weight.append((rename(name), new_weight))
+            batch_weight = unpack_collocated_bucket(
+                state_dict,
+                Worker.torch_platform.current_device(),
+                rename=rename,
+            )
         else:
             # disaggregate mode, recv tensor directly
-            for name, tensor in state_dict.items():
-                batch_weight.append((rename(name), tensor))
+            batch_weight = [
+                (rename(name), tensor) for name, tensor in state_dict.items()
+            ]
 
         model.load_weights(batch_weight)
         if self._sync_draft_model is not None:
@@ -933,48 +935,6 @@ class Scheduler(_Scheduler):
                     output_hidden_states,
                 )
             )
-
-
-def posi_norm(tensor: torch.Tensor):
-    # use a position-aware norm to do validate. otherwise the misalignment cannot be detect.
-    posi_tensor = (
-        torch.arange(tensor.numel(), dtype=tensor.dtype, device=tensor.device).view_as(
-            tensor
-        )
-        / tensor.numel()
-        - 0.5
-    )
-    return (tensor - posi_tensor).norm()
-
-
-def validate_weight_init(model):
-    weight_norm_dict = {}
-
-    for key, value in model.state_dict().items():
-        weight_norm_dict[key] = posi_norm(value)
-
-    # avoid release memory before norm kernel launch (gpu is async from cpu)
-    Worker.torch_platform.synchronize()
-    return weight_norm_dict
-
-
-def validate_weight_diff(model, weight_norm_dict):
-    weight_norm_dict_sync = {}
-    diff_keys = []
-
-    for name, value in model.state_dict().items():
-        weight_norm_dict_sync[name] = posi_norm(value)
-
-    for k in weight_norm_dict_sync.keys():
-        if not torch.allclose(
-            weight_norm_dict_sync[k],
-            weight_norm_dict[k],
-            rtol=1e-3,
-            atol=1e-4,
-        ):
-            diff_keys.append(k)
-
-    return diff_keys
 
 
 def run_scheduler_process(*args, **kwargs):

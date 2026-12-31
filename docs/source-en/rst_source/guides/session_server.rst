@@ -33,12 +33,6 @@ The setup below applies to **agentic** tasks (embodied SGLang runs enable the se
 
 Startup config validation for agentic tasks requires asynchronous mode (``runner.async_mode: true``), HTTP transport (``session_server.transport: http``), a server rollout backend (``backend_type: server``), ``retract`` or ``in_place`` pause mode, and the auto-scheduler disabled.
 
-SGLang sessions need ``rollout.detokenize: true`` to use stop strings or a positive ``min_new_tokens``. When detokenization is off, SGLang sessions ignore the configured minimum and reject a positive minimum supplied per turn. Use ``stop_token_ids`` to stop generation without a tokenizer.
-
-Managed vLLM servers keep their tokenizer active. Setting ``rollout.detokenize: false`` leaves their ``stop`` and ``min_new_tokens`` defaults in effect.
-
-With vLLM, ``rollout.pause_mode: in_place`` resumes in-flight requests after a weight update using cached keys and values from the previous weights. Use ``retract`` to recompute them.
-
 Backend Support
 ~~~~~~~~~~~~~~~
 
@@ -62,11 +56,17 @@ Backend Support
      - Shared SGLang router (``rollout.router.enable: true``)
      - Direct server URLs (``rollout.router.enable: false``)
    * - **Placement & weight sync**
-     - Disaggregated; RLinf P2P weight sync
-     - Disaggregated (NCCL WTE) or single-node TP=PP=1 collocated (CUDA IPC WTE); each instance fits on one node
+     - Disaggregated; RLinf weight sync
+     - Disaggregated or collocated (``actor.enable_offload: false``); RLinf weight sync plugin; each instance fits on one node
    * - **Rollout logprobs**
      - Full support, including ``topk_log_probs``
      - ``topk_log_probs: 0``; policy temperature ``1.0`` allows per-turn sampling overrides, while other values in ``[0.01, 2]`` require matching temperature without truncation, penalties, or token masks
+
+SGLang sessions need ``rollout.detokenize: true`` for stop strings or a positive ``min_new_tokens`` (with detokenization off, use ``stop_token_ids``). Managed vLLM servers keep their tokenizer active regardless of ``rollout.detokenize``.
+
+.. warning::
+
+   With vLLM, ``rollout.pause_mode: in_place`` resumes in-flight requests after a weight update using KV entries computed by earlier weights. Use ``rollout.pause_mode: retract`` to recompute KV with the new weights.
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -91,13 +91,14 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-For vLLM 0.34.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
-
-In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
+For vLLM 0.34.0 on CUDA 13, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` with the same 8-GPU layout and CLI overrides:
 
 .. code-block:: bash
 
-   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
+   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+     tools.search.server_addr=localhost:8000
 
 How It Works
 ------------
@@ -128,11 +129,7 @@ Each group flows through four steps:
 
 4. **Deliver:** Once the group completes, metadata goes to the buffer worker; at hand-off, the actor fetches the payloads and assembles training sequences.
 
-Control calls (pause, resume, and weight sync) stay off the router path: rollout workers manage generation pauses while weights transfer directly from the actor to each rollout engine.
-
-With disaggregated vLLM, RLinf assigns each rollout instance to one FSDP actor rank. Each sender broadcasts every weight bucket to all the model ranks of its assigned instances in a separate NCCL group. All FSDP ranks participate in weight gathers and error checks, including ranks without an instance.
-
-For example, with two actor ranks and three TP=2 instances, actor 0 updates instances 0 and 1 while actor 1 updates instance 2. Both TP ranks of each instance receive the same broadcast. With a single instance, only actor 0 sends.
+Control calls (pause, resume, and weight sync) bypass the router: rollout workers coordinate pause windows while paired actor and rollout ranks transfer weights directly over RLinf transport (on vLLM, through RLinf's native weight-sync plugin).
 
 .. note::
 
@@ -228,15 +225,13 @@ Multi-Node Deployment
 
 - **Network scope (SGLang):** Rollout engines listen on ``0.0.0.0`` so the router can reach remote nodes. Off-host requests are limited to ``/generate``, ``/health``, ``/server_info``, and ``/model_info``; other control endpoints return HTTP 403 remotely (loopback stays unrestricted).
 
-- **Network scope (vLLM):** Single-node servers listen only on loopback, while multi-node NCCL servers listen on their Ray node IP and filter requests by TCP peer IP. Local requests are unrestricted, and only local clients can pause or resume generation or query the weight version. All remote hosts can call ``/v1/completions``, but each server accepts remote weight updates only from the node hosting its assigned actor rank.
+- **Network scope (vLLM):** Single-node servers listen only on loopback (``127.0.0.1``). Multi-node servers listen on ``0.0.0.0`` and advertise their Ray node IP so remote session servers can call ``/v1/completions`` and ``/health``; all pause, resume, and weight-sync routes return HTTP 403 off-host and accept loopback requests only.
 
 - **Idle connections:** Clients must close idle HTTP connections before servers do. Config validation enforces this via ``keep_alive_s`` and ``engine_keep_alive_s``; keep the defaults unless needed.
 
 .. warning::
 
    Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching ``train.py``. RLinf propagates the ``train.py`` process environment to workers.
-
-   When running vLLM weight transfer, deploy on trusted hosts in an isolated network: weight transfer enables vLLM development routes, CUDA IPC accepts serialized Python objects, and peer-IP filtering grants access at the host level.
 
 Monitoring and Reference
 ------------------------

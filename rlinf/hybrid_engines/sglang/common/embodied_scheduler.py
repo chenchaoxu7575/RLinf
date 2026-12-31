@@ -32,8 +32,8 @@ from rlinf.hybrid_engines.sglang.common.io_struct import (
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import (
     EMBODIED_WHITELISTED_PATHS,
 )
-from rlinf.hybrid_engines.sglang.common.weight_target import receive_hf_weights
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
+from rlinf.hybrid_engines.weight_syncer.receiver import receive_hf_weights
 from rlinf.scheduler import Worker
 from rlinf.utils.pinned_offload import pinned_offload_context
 

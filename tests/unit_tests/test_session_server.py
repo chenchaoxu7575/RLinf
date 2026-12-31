@@ -14449,8 +14449,18 @@ class TestTieredPayloadOffload:
                 sync_model_to_rollout=lambda version: rpc("transfer", transfer_error)
             )
 
-        runner.actor = SimpleNamespace(on_error=actor_on_error)
+        def rollout_on_error(policy: ErrorPolicy) -> SimpleNamespace:
+            assert policy is ErrorPolicy.RAISE
+            return SimpleNamespace(
+                sync_model_from_actor=lambda version: rpc("rollout_recv")
+            )
+
+        runner.actor = SimpleNamespace(
+            on_error=actor_on_error,
+            del_reshard_state_dict=lambda: rpc("del_reshard"),
+        )
         runner.rollout = SimpleNamespace(
+            on_error=rollout_on_error,
             pause_generation=lambda mode: rpc("pause"),
             continue_generation=lambda: rpc("resume"),
             stop=lambda: rpc("stop_rollout", RuntimeError("shutdown failed")),
@@ -14483,7 +14493,14 @@ class TestTieredPayloadOffload:
         with pytest.raises(RuntimeError) as exc:
             runner.run()
         assert exc.value is transfer_error
-        assert events == ["pause", "transfer", "stop_session", "stop_rollout", "finish"]
+        assert events == [
+            "pause",
+            "transfer",
+            "rollout_recv",
+            "stop_session",
+            "stop_rollout",
+            "finish",
+        ]
 
     def test_async_agent_runner_teardown_on_abnormal_and_normal_exit(self):
         """AsyncAgentRunner.run() cleans up rollouts on failure without double-stopping."""
@@ -14593,3 +14610,455 @@ class TestTieredPayloadOffload:
                 with pytest.raises(RuntimeError, match="boom"):
                     runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]
+
+    def test_vllm_server_process_urls_and_weight_update_lifecycle(self, monkeypatch):
+        from rlinf.workers.rollout.vllm.process import VLLMServerProcess
+
+        local_proc = VLLMServerProcess({}, 18080, engine_keep_alive_s=60)
+        assert local_proc.base_url == "http://127.0.0.1:18080"
+        assert local_proc.control_url == "http://127.0.0.1:18080"
+        local_proc.stop()
+
+        multi_proc = VLLMServerProcess(
+            {},
+            18081,
+            engine_keep_alive_s=60,
+            bind_host="0.0.0.0",
+            advertise_host="10.0.0.7",
+        )
+        assert multi_proc.base_url == "http://10.0.0.7:18081"
+        assert multi_proc.control_url == "http://127.0.0.1:18081"
+
+        posted: list[tuple[str, dict]] = []
+
+        class _OkResp:
+            def raise_for_status(self) -> None:
+                return None
+
+        def fake_post(url: str, *, json: dict, timeout=None):
+            posted.append((url, json))
+            return _OkResp()
+
+        monkeypatch.setattr(multi_proc._http, "post", fake_post)
+        multi_proc.run_weight_update({"expected_version": 3}, weight_version="3")
+        assert posted == [
+            ("http://127.0.0.1:18081/start_weight_update", {}),
+            (
+                "http://127.0.0.1:18081/update_weights",
+                {"update_info": {"expected_version": 3}},
+            ),
+            ("http://127.0.0.1:18081/finish_weight_update", {"weight_version": "3"}),
+        ]
+
+        # When /update_weights fails, /finish_weight_update must NOT be called.
+        posted.clear()
+
+        def failing_update_post(url: str, *, json: dict, timeout=None):
+            posted.append((url, json))
+            if url.endswith("/update_weights"):
+                raise RuntimeError("recv failed")
+            return _OkResp()
+
+        monkeypatch.setattr(multi_proc._http, "post", failing_update_post)
+        with pytest.raises(RuntimeError, match="recv failed"):
+            multi_proc.run_weight_update({"expected_version": 4}, weight_version="4")
+        assert [url for url, _ in posted] == [
+            "http://127.0.0.1:18081/start_weight_update",
+            "http://127.0.0.1:18081/update_weights",
+        ]
+        multi_proc.stop()
+
+        ipv6_proc = VLLMServerProcess(
+            {},
+            18082,
+            engine_keep_alive_s=60,
+            bind_host="::",
+            advertise_host="2001:db8::1",
+        )
+        assert ipv6_proc.base_url == "http://[2001:db8::1]:18082"
+        assert ipv6_proc.control_url == "http://[::1]:18082"
+        ipv6_proc.stop()
+
+        # Verify is_alive() checks only the managed process tree (never system-wide
+        # psutil.net_connections) and rejects listeners in unrelated process groups.
+        import http.server
+        import multiprocessing as mp
+        import socket
+        import threading
+
+        import psutil
+
+        def _forbid_system_net_connections(*_args, **_kwargs):
+            raise AssertionError("must not call system-wide psutil.net_connections")
+
+        monkeypatch.setattr(psutil, "net_connections", _forbid_system_net_connections)
+
+        ctx = mp.get_context("spawn")
+        ready_q = ctx.Queue()
+        owned_child = ctx.Process(
+            target=_run_health_listener_in_new_pgrp, args=("127.0.0.1", ready_q)
+        )
+        owned_child.start()
+        owned_proc = None
+        try:
+            owned_port = ready_q.get(timeout=15)
+            owned_proc = VLLMServerProcess({}, owned_port, engine_keep_alive_s=60)
+            owned_proc._proc = owned_child
+            assert owned_proc.is_alive() is True
+        finally:
+            if owned_proc is not None:
+                owned_proc.stop()
+            elif owned_child.is_alive():
+                owned_child.terminate()
+                owned_child.join(timeout=5)
+            ready_q.close()
+
+        class _LocalHealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return None
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            unrelated_port = s.getsockname()[1]
+        unrelated_httpd = http.server.HTTPServer(
+            ("127.0.0.1", unrelated_port), _LocalHealthHandler
+        )
+        unrelated_thread = threading.Thread(
+            target=unrelated_httpd.serve_forever, daemon=True
+        )
+        unrelated_thread.start()
+        sleeper_ready_q = ctx.Queue()
+        sleeper_child = ctx.Process(target=_sleep_in_new_pgrp, args=(sleeper_ready_q,))
+        sleeper_child.start()
+        unrelated_proc = None
+        try:
+            sleeper_ready_q.get(timeout=15)
+            unrelated_proc = VLLMServerProcess(
+                {}, unrelated_port, engine_keep_alive_s=60
+            )
+            unrelated_proc._proc = sleeper_child
+            assert unrelated_proc.is_alive() is False
+        finally:
+            unrelated_httpd.shutdown()
+            unrelated_httpd.server_close()
+            unrelated_thread.join(timeout=5)
+            if unrelated_proc is not None:
+                unrelated_proc.stop()
+            elif sleeper_child.is_alive():
+                sleeper_child.terminate()
+                sleeper_child.join(timeout=5)
+            sleeper_ready_q.close()
+
+    def test_vllm_server_worker_builds_rlinf_plugin_args_and_syncs_concurrently(
+        self, monkeypatch
+    ):
+        from test_placement import create_fake_cluster
+
+        import rlinf.workers.rollout.vllm.server_worker as sw_mod
+        from rlinf.scheduler import ErrorPolicy, WorkerAddress
+        from rlinf.utils.placement import ModelParallelComponentPlacement
+        from rlinf.workers.rollout.vllm.server_worker import VLLMServerWorker
+
+        cfg = OmegaConf.create(
+            {
+                "cluster": {
+                    "num_nodes": 2,
+                    "component_placement": {"actor": "0-3", "rollout,reward": "4-7"},
+                },
+                "runner": {"seq_length": 4096, "resume_dir": None},
+                "actor": {"group_name": "ActorGroup", "model": {}},
+                "algorithm": {"sampling_params": {"temperature": 1.0}},
+                "session_server": {"engine_keep_alive_s": 60},
+                "rollout": {
+                    "group_name": "RolloutGroup",
+                    "rollout_backend": "vllm",
+                    "tensor_parallel_size": 2,
+                    "pipeline_parallel_size": 1,
+                    "gpu_memory_utilization": 0.6,
+                    "pause_mode": "retract",
+                    "model": {
+                        "model_path": "/model",
+                        "trust_remote_code": False,
+                        "precision": "bf16",
+                    },
+                    "vllm": {
+                        "backend_type": "server",
+                        "enable_chunked_prefill": True,
+                        "enable_prefix_caching": True,
+                        "attention_backend": "FLASH_ATTN",
+                    },
+                },
+            }
+        )
+        cluster = create_fake_cluster(num_nodes=2, accelerators_per_node=4)
+        placement = ModelParallelComponentPlacement(cfg, cluster)
+
+        worker = VLLMServerWorker.__new__(VLLMServerWorker)
+        worker._cfg = cfg
+        worker._placement = placement
+        worker._rank = 0
+        worker._process = None
+        worker._worker_address = WorkerAddress("RolloutGroup", 0)
+        worker._worker_info = SimpleNamespace(node_ip="10.0.0.9")
+        worker.acquire_free_port = lambda: 19000
+
+        args = worker._build_server_args()
+        assert args["weight_transfer_config"] == {"backend": "rlinf"}
+        init_info = worker._build_weight_sync_init_info()
+        assert init_info == {
+            "parent_group_name": "RolloutGroup",
+            "parent_ranks": [0],
+            "actor_group_name": "ActorGroup",
+            "is_collocated": False,
+            "worker_to_actor_rank": [0, 1],
+            "validate_weight_first_sync": False,
+        }
+
+        launched: dict[str, Any] = {}
+        registered: list[tuple[str, str]] = []
+
+        class _FakeProc:
+            def __init__(
+                self,
+                server_args,
+                port,
+                *,
+                engine_keep_alive_s,
+                bind_host,
+                advertise_host,
+            ) -> None:
+                launched.update(
+                    server_args=server_args,
+                    port=port,
+                    bind_host=bind_host,
+                    advertise_host=advertise_host,
+                )
+                self.base_url = f"http://{advertise_host}:{port}"
+                self.alive = False
+                self.shutdown_called = False
+
+            def start(self) -> None:
+                self.alive = True
+
+            def is_alive(self) -> bool:
+                return self.alive
+
+            def init_weight_sync(self, info, *, timeout=None) -> None:
+                launched["init_info"] = info
+
+            def shutdown_weight_sync(self, *, timeout=None) -> None:
+                self.shutdown_called = True
+
+            def stop(self) -> None:
+                self.alive = False
+
+        class _FakeCluster:
+            get_collective_timeout = staticmethod(sw_mod.Cluster.get_collective_timeout)
+
+            def __new__(cls):
+                return cluster
+
+        monkeypatch.setattr(sw_mod, "Cluster", _FakeCluster)
+        monkeypatch.setattr(sw_mod, "VLLMServerProcess", _FakeProc)
+        monkeypatch.setattr(
+            sw_mod.ConnectionManager,
+            "get_proxy",
+            lambda: SimpleNamespace(
+                register_http_endpoint=lambda name, url: registered.append((name, url)),
+                unregister_http_endpoint=lambda name,
+                expected_url=None: registered.clear(),
+            ),
+        )
+        worker.init_worker()
+        assert launched["bind_host"] == "0.0.0.0"
+        assert launched["advertise_host"] == "10.0.0.9"
+        assert launched["server_args"]["middleware"] == [
+            "rlinf.hybrid_engines.vllm.common.peer_whitelist.VLLMPeerWhitelist"
+        ]
+        assert launched["init_info"] == init_info
+        assert registered == [("RolloutGroup:0", "http://10.0.0.9:19000")]
+
+        proc = worker._process
+        worker.stop()
+        assert proc.shutdown_called is True
+        assert registered == []
+
+        # Concurrent sync_weights_from_actor must launch both handles before waiting.
+        import threading
+        import time
+
+        order: list[str] = []
+        order_lock = threading.Lock()
+
+        def record(entry: str) -> None:
+            with order_lock:
+                order.append(entry)
+
+        def make_handle(tag: str):
+            record(f"start:{tag}")
+            return SimpleNamespace(wait=lambda: record(f"wait:{tag}"))
+
+        actor = SimpleNamespace(
+            on_error=lambda p: (
+                assert_policy(p),
+                SimpleNamespace(
+                    sync_model_to_rollout=lambda version: make_handle(
+                        f"actor:{version}"
+                    )
+                ),
+            )[1],
+            del_reshard_state_dict=lambda: make_handle("del_reshard"),
+        )
+        rollout = SimpleNamespace(
+            on_error=lambda p: (
+                assert_policy(p),
+                SimpleNamespace(
+                    sync_model_from_actor=lambda version: make_handle(
+                        f"rollout:{version}"
+                    )
+                ),
+            )[1],
+        )
+
+        def assert_policy(policy: ErrorPolicy) -> None:
+            assert policy is ErrorPolicy.RAISE
+
+        VLLMServerWorker.sync_weights_from_actor(actor, rollout, version=3)
+        assert order[:2] == ["start:actor:3", "start:rollout:3"]
+        assert set(order[2:4]) == {"wait:actor:3", "wait:rollout:3"}
+        assert order[4:] == ["start:del_reshard", "wait:del_reshard"]
+
+        # Fast-failover: if rollout fails while actor is blocked, surface immediately.
+        unblock_actor = threading.Event()
+        del_called = False
+
+        def mark_del_called():
+            nonlocal del_called
+            del_called = True
+            return SimpleNamespace(wait=lambda: None)
+
+        blocking_actor = SimpleNamespace(
+            on_error=lambda p: SimpleNamespace(
+                sync_model_to_rollout=lambda version: SimpleNamespace(
+                    wait=lambda: unblock_actor.wait(timeout=10.0)
+                )
+            ),
+            del_reshard_state_dict=mark_del_called,
+        )
+        failing_rollout = SimpleNamespace(
+            on_error=lambda p: SimpleNamespace(
+                sync_model_from_actor=lambda version: SimpleNamespace(
+                    wait=lambda: (_ for _ in ()).throw(
+                        RuntimeError("rollout recv boom")
+                    )
+                )
+            ),
+        )
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(RuntimeError, match="rollout recv boom"):
+                VLLMServerWorker.sync_weights_from_actor(
+                    blocking_actor, failing_rollout, version=4
+                )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0, (
+                f"Expected fast failover in <1.0s, blocked for {elapsed:.2f}s"
+            )
+            assert del_called is False
+        finally:
+            unblock_actor.set()
+
+        # TP=2, PP=2 placement maps 4 actor ranks <-> (0, 0)..(0, 3) in both modes.
+        from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+        from rlinf.workers.rollout.utils import RankMapper
+
+        for comp_placement, expected_colloc in (
+            ({"actor": "0-3", "rollout,reward": "4-7"}, False),
+            ({"actor,rollout,reward": "0-3"}, True),
+        ):
+            pp_cfg = OmegaConf.create(
+                {
+                    "cluster": {
+                        "num_nodes": 1,
+                        "component_placement": comp_placement,
+                    },
+                    "runner": {"seq_length": 4096, "resume_dir": None},
+                    "actor": {"group_name": "ActorGroup", "model": {}},
+                    "rollout": {
+                        "group_name": "RolloutGroup",
+                        "rollout_backend": "vllm",
+                        "tensor_parallel_size": 2,
+                        "pipeline_parallel_size": 2,
+                        "vllm": {"backend_type": "server"},
+                    },
+                }
+            )
+            pp_placement = ModelParallelComponentPlacement(
+                pp_cfg, create_fake_cluster(num_nodes=1, accelerators_per_node=8)
+            )
+            assert pp_placement.rollout_pp_size == 2
+            assert pp_placement.rollout_gpus_per_process == 4
+            assert pp_placement.is_collocated is expected_colloc
+            rollout_to_actor = RankMapper.get_rollout_rank_to_actor_rank_map(
+                pp_placement
+            )
+            assert rollout_to_actor == {
+                (0, 0): 0,
+                (0, 1): 1,
+                (0, 2): 2,
+                (0, 3): 3,
+            }
+            for actor_rank in range(4):
+                pp_actor = FSDPActor.__new__(FSDPActor)
+                pp_actor._component_placement = pp_placement
+                pp_actor._rank = actor_rank
+                pp_actor.log_info = lambda msg: None
+                pp_actor._setup_rollout_weight_dst_ranks()
+                expected_dst = (0, actor_rank) if expected_colloc else [(0, actor_rank)]
+                assert pp_actor._weight_dst_rank_in_rollout == expected_dst
+            pp_worker = VLLMServerWorker.__new__(VLLMServerWorker)
+            pp_worker._cfg = pp_cfg
+            pp_worker._placement = pp_placement
+            pp_worker._rank = 0
+            pp_worker._worker_address = WorkerAddress("RolloutGroup", 0)
+            assert pp_worker._build_weight_sync_init_info()["worker_to_actor_rank"] == [
+                0,
+                1,
+                2,
+                3,
+            ]
+
+
+def _run_health_listener_in_new_pgrp(host: str, ready_q: Any) -> None:
+    """Spawn-safe helper serving HTTP 200 on /health in its own process group."""
+    import http.server
+    import os
+
+    os.setpgrp()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return None
+
+    server = http.server.HTTPServer((host, 0), _Handler)
+    ready_q.put(server.server_address[1])
+    server.serve_forever()
+
+
+def _sleep_in_new_pgrp(ready_q: Any) -> None:
+    """Spawn-safe helper running in its own process group without listening."""
+    import os
+    import time
+
+    os.setpgrp()
+    ready_q.put(os.getpid())
+    while True:
+        time.sleep(1)

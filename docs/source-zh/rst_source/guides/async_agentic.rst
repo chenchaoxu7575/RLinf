@@ -26,7 +26,7 @@
    agentloop:
      task_name: searchr1      # 异步模式下必填
 
-``component_placement`` 总要求有 ``reward`` 一项，所以这里保留了它；Search-R1 的 reward 在 agent loop 里计算，不会启动 reward worker。缺少上面任何一项要求的配置，会在配置校验阶段直接报错，不会等到 worker 启动之后。
+``component_placement`` 总要求有 ``reward`` 一项，所以这里保留了它；Search-R1 的 reward 在 agent loop 里计算，不会启动 reward worker。SGLang 可直接配合上述配置运行；vLLM ``server`` 模式还须开启 ``session_server.enable: True`` 并配合 FSDP actor（见 :doc:`Session Server <session_server>`）。缺少上面任何一项要求的配置，会在配置校验阶段直接报错，不会等到 worker 启动之后。
 
 其余配置都有默认值。下表是最可能需要调整的几项，后文会逐一说明什么时候需要改。
 

@@ -2,14 +2,15 @@ SGLang & vLLM Versions
 ======================
 
 RLinf can plug different *generation backends* into its
-reinforcement-learning pipeline. Both **SGLang and vLLM** are supported;
+reinforcement-learning pipeline. Both **SGLang and vLLM** are supported.
 
 .. note::
 
-   RLinf supports **SGLang 0.4.4 -> 0.5.22**. The vLLM ``engine`` backend supports
-   ``0.8.5 <= vLLM < 0.9.0`` and ``0.22.0 <= vLLM < 0.24.0``.
-   No manual patching is required - the framework detects the
-   installed version and loads the matching shim automatically.
+   RLinf supports **SGLang 0.4.4 -> 0.5.22**. For vLLM, ``engine`` mode supports
+   ``0.8.5 <= vLLM < 0.9.0`` and ``0.22.0 <= vLLM < 0.24.0``, and ``server``
+   mode supports **vLLM 0.34.0** (CUDA 13). No manual patching is required -
+   the framework detects the installed version and loads the matching shim or
+   plugin automatically.
 
 Supported engine builds
 -----------------------
@@ -78,13 +79,15 @@ given as well:
 An unsupported version fails immediately and prints the builds that do exist,
 rather than resolving into a broken environment.
 
-SGLang 0.5.22 ships CUDA 13 wheels only (driver 580 or newer) and supports both
-``agentic`` and the Qwen3-VL embodied target:
+SGLang 0.5.22 and vLLM 0.34.0 ship CUDA 13 wheels only (driver 580 or newer):
 
 .. code-block:: bash
 
-   # agentic target (Python 3.12, torch 2.14.1 cu13, Megatron-Core 0.18, TE 2.17)
+   # SGLang 0.5.22 agentic target (Python 3.12, torch 2.14.1 cu13, Megatron-Core 0.18, TE 2.17)
    rlinf install agentic --sglang 0.5.22
+
+   # vLLM 0.34.0 agentic server mode (Python 3.12, torch 2.14.0 cu13)
+   rlinf install agentic --engine vllm --vllm 0.34.0
 
    # Qwen3-VL embodied target
    rlinf install embodied --model qwen3_vl --env libero \

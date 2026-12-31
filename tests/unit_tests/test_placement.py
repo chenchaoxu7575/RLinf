@@ -973,22 +973,6 @@ class TestDisaggregatedMultiAgentPlacement:
         for actor_rank in range(8):
             assert rank_map[actor_rank] == [(actor_rank, 0)]
 
-    @pytest.mark.parametrize(
-        "tp,pp,senders",
-        [(4, 2, [0]), (2, 2, [0, 1]), (2, 1, [0, 0, 1, 2])],
-    )
-    def test_rollout_instance_senders(self, tp, pp, senders):
-        from rlinf.workers.rollout.utils import RankMapper
-
-        cfg = self._make_config()
-        cfg.cluster.component_placement.actor = "0-2"
-        cfg.rollout.tensor_parallel_size = tp
-        cfg.rollout.pipeline_parallel_size = pp
-        placement = ModelParallelComponentPlacement(cfg, create_fake_cluster(2, 8))
-        assert RankMapper.get_rollout_instance_to_actor_rank_map(placement) == dict(
-            enumerate(senders)
-        )
-
 
 class TestSearchr1DisaggregatedValidation:
     """validate_searchr1_cfg: Megatron and FSDP MA actors may run disaggregated,
@@ -2391,6 +2375,7 @@ class TestSearchr1AsyncAdmissionCfg:
         placement.is_disaggregated = True
         placement.actor_dp_size = 4
         placement.rollout_num_model_instances = 2
+        placement.rollout_nnodes_per_model_instance = 1
         with (
             mock.patch.object(cfg_mod, "Cluster"),
             mock.patch.object(
@@ -2503,8 +2488,6 @@ class TestSearchr1AsyncAdmissionCfg:
     @pytest.mark.parametrize(
         ("key", "value", "error"),
         [
-            ("cluster.num_nodes", 2, "one node"),
-            ("rollout.tensor_parallel_size", 2, "one server per actor rank"),
             ("rollout.pause_mode", "drain", "pause_mode"),
             ("rollout.vllm.backend_type", "unknown", "backend_type"),
             ("actor.training_backend", "megatron", "fsdp"),
@@ -2525,6 +2508,36 @@ class TestSearchr1AsyncAdmissionCfg:
         OmegaConf.update(cfg, key, value, merge=False)
         with pytest.raises(ValueError, match=error):
             self._validate_vllm(cfg)
+
+    def test_vllm_server_allows_collocated_multi_node_and_tp_and_rejects_cross_node_instance(
+        self,
+    ):
+        cfg_tp2 = self._vllm_config()
+        cfg_tp2.rollout.tensor_parallel_size = 2
+        self._validate_vllm(cfg_tp2)
+
+        cfg_multi_node = self._vllm_config()
+        cfg_multi_node.cluster.num_nodes = 2
+        cfg_multi_node.cluster.component_placement = {"actor,rollout,reward": "0-7"}
+        cfg_multi_node.rollout.tensor_parallel_size = 2
+        self._validate_vllm(cfg_multi_node)
+
+        cfg_cross_node_instance = self._vllm_config()
+        cfg_cross_node_instance.cluster.num_nodes = 2
+        cfg_cross_node_instance.cluster.component_placement = {
+            "actor,rollout,reward": "0-7"
+        }
+        cfg_cross_node_instance.rollout.tensor_parallel_size = 8
+        with pytest.raises(AssertionError, match="Cross-node"):
+            self._validate_vllm(cfg_cross_node_instance)
+
+        cfg_hybrid = self._vllm_config()
+        cfg_hybrid.cluster.component_placement = {
+            "actor": "0-1",
+            "rollout,reward": "1-2",
+        }
+        with pytest.raises(ValueError, match="collocated mode.*disaggregated mode"):
+            self._validate_vllm(cfg_hybrid)
 
     def test_vllm_server_requires_explicit_zero_kl_beta(self):
         cfg = self._vllm_config()

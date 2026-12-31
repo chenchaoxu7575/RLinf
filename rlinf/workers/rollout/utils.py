@@ -15,6 +15,8 @@
 import asyncio
 import json
 import os
+import queue
+import threading
 import time
 import typing
 from contextlib import contextmanager
@@ -28,15 +30,12 @@ from rlinf.config import (
 )
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
-from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     RolloutSyncMode,
 )
-from rlinf.utils.precision import torch_dtype_from_precision
 
 if typing.TYPE_CHECKING:
-    import torch
     from vllm.outputs import RequestOutput
 
     from rlinf.workers.rollout.session_server.agentic_adapter import (
@@ -103,22 +102,6 @@ def print_multi_sglang_outputs(prompts, outputs: list[list[dict]], tokenizer):
 
 
 class RankMapper:
-    @staticmethod
-    def get_rollout_instance_to_actor_rank_map(
-        placement: ModelParallelComponentPlacement,
-    ) -> dict[int, int]:
-        """Assign one actor to each disaggregated rollout model instance.
-
-        A server receives full weights for all of its TP and PP ranks, so it
-        counts as one logical receiver.
-        """
-        rank_map = DisaggRankMapper.get_rollout_rank_to_actor_rank_map(
-            actor_world_size=placement.actor_world_size,
-            rollout_tp_size=1,
-            rollout_world_size=placement.rollout_num_model_instances,
-        )
-        return {instance: actor for (instance, _), actor in rank_map.items()}
-
     @classmethod
     def get_actor_rank_to_rollout_rank_map(
         cls,
@@ -132,6 +115,7 @@ class RankMapper:
             placement.actor_world_size,
             placement.rollout_tp_size,
             placement.rollout_world_size,
+            rollout_pp_size=placement.rollout_pp_size,
         )
 
     @classmethod
@@ -146,6 +130,7 @@ class RankMapper:
             placement.actor_world_size,
             placement.rollout_tp_size,
             placement.rollout_world_size,
+            rollout_pp_size=placement.rollout_pp_size,
         )
 
     @staticmethod
@@ -172,10 +157,20 @@ class CollocateRankMapper(RankMapper):
         actor_world_size: int,
         rollout_tp_size: int,
         rollout_world_size: int,
+        rollout_pp_size: int = 1,
     ) -> dict[int, tuple[int, int]]:
         """Map actor 1D rank to rollout transmission 2D rank."""
+        if rollout_tp_size < 1 or rollout_pp_size < 1:
+            raise ValueError(
+                f"Expected positive rollout_tp_size={rollout_tp_size} and "
+                f"rollout_pp_size={rollout_pp_size}."
+            )
+        ranks_per_instance = rollout_tp_size * rollout_pp_size
         return {
-            actor_rank: (actor_rank // rollout_tp_size, actor_rank % rollout_tp_size)
+            actor_rank: (
+                actor_rank // ranks_per_instance,
+                actor_rank % ranks_per_instance,
+            )
             for actor_rank in range(actor_world_size)
         }
 
@@ -187,6 +182,7 @@ class CollocateRankMapper(RankMapper):
         actor_world_size: int,
         rollout_tp_size: int,
         rollout_world_size: int,
+        rollout_pp_size: int = 1,
     ):
         """Inverse of get_actor_rank_to_rollout_rank_map."""
         rank_map = cls.get_actor_rank_to_rollout_rank_map(
@@ -195,6 +191,7 @@ class CollocateRankMapper(RankMapper):
             actor_world_size,
             rollout_tp_size,
             rollout_world_size,
+            rollout_pp_size=rollout_pp_size,
         )
         return {v: k for k, v in rank_map.items()}
 
@@ -219,24 +216,29 @@ class DisaggRankMapper(RankMapper):
         rollout_world_size: int = 1,
         rollout_sp_degree: int = 1,
         rollout_dp_size: int = 1,
+        rollout_pp_size: int = 1,
     ) -> dict[int, list[tuple[int, int]]]:
         """Map actor 1D rank to a list of rollout transmission 2D ranks
         ``(engine_id, rank_in_engine)``. Each receiver has exactly one sender.
-        Each instance has ``rollout_dp_size * rollout_tp_size * rollout_sp_degree``
+        Each instance has ``rollout_dp_size * rollout_tp_size * rollout_pp_size * rollout_sp_degree``
         model ranks. DP counts full replicas, not SRT attention-DP groups.
         """
-        ranks_per_instance = rollout_dp_size * rollout_tp_size * rollout_sp_degree
+        ranks_per_instance = (
+            rollout_dp_size * rollout_tp_size * rollout_pp_size * rollout_sp_degree
+        )
         if (
             rollout_tp_size < 1
+            or rollout_pp_size < 1
             or rollout_sp_degree < 1
             or rollout_dp_size < 1
             or rollout_world_size % ranks_per_instance
         ):
             raise ValueError(
-                f"Expected positive rollout_tp_size={rollout_tp_size} and "
+                f"Expected positive rollout_tp_size={rollout_tp_size}, "
+                f"rollout_pp_size={rollout_pp_size}, "
                 f"rollout_sp_degree={rollout_sp_degree}, rollout_dp_size={rollout_dp_size}, with "
                 f"rollout_world_size={rollout_world_size} divisible by "
-                f"DP*TP*SP={ranks_per_instance}"
+                f"DP*TP*PP*SP={ranks_per_instance}"
             )
         rank_map = {}
         for actor_rank in range(actor_world_size):
@@ -279,6 +281,7 @@ class DisaggRankMapper(RankMapper):
         rollout_world_size: int = 1,
         rollout_sp_degree: int = 1,
         rollout_dp_size: int = 1,
+        rollout_pp_size: int = 1,
     ) -> dict[tuple[int, int], int]:
         """Inverse of get_actor_rank_to_rollout_rank_map."""
         rank_map = cls.get_actor_rank_to_rollout_rank_map(
@@ -289,6 +292,7 @@ class DisaggRankMapper(RankMapper):
             rollout_world_size,
             rollout_sp_degree=rollout_sp_degree,
             rollout_dp_size=rollout_dp_size,
+            rollout_pp_size=rollout_pp_size,
         )
         result_map = {}
         for actor_rank, rollout_2d_ranks in rank_map.items():
@@ -342,149 +346,29 @@ LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")
 EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
-class RolloutWeightSyncer(typing.Protocol):
-    """Uniform actor-to-rollout weight synchronization contract."""
+def wait_weight_sync_handles(*handles: typing.Any) -> None:
+    """Wait on concurrent weight-sync RPC handles and raise immediately on the first failure."""
+    if not handles:
+        return
+    # Resolve .wait attributes on the caller thread before spawning daemon threads.
+    wait_fns = [handle.wait for handle in handles]
+    results: queue.SimpleQueue[BaseException | None] = queue.SimpleQueue()
 
-    def sync(
-        self,
-        state_dict: dict[str, "torch.Tensor"],
-        *,
-        version: int | None = None,
-    ) -> None:
-        """Synchronize one sharded actor state dict to the rollout group."""
-        ...
+    def _wait_one(wait_fn: typing.Callable[[], typing.Any]) -> None:
+        try:
+            wait_fn()
+        except BaseException as exc:
+            results.put(exc)
+        else:
+            results.put(None)
 
-    def close(self) -> None:
-        """Release any persistent transport resources."""
-        ...
+    for wait_fn in wait_fns:
+        threading.Thread(target=_wait_one, args=(wait_fn,), daemon=True).start()
 
-
-class ChannelWeightSyncer:
-    """Synchronize sharded FSDP weights over RLinf scheduler channels."""
-
-    def __init__(
-        self,
-        send_hf_weights: typing.Callable[..., None],
-        group_name: str,
-        targets: list[tuple[int, int]],
-        *,
-        use_cuda_ipc: bool,
-        sync_precision: int | str | None = None,
-    ) -> None:
-        self._send_hf_weights = send_hf_weights
-        self._group_name = group_name
-        self.targets = targets
-        self._use_cuda_ipc = use_cuda_ipc
-        self._dtype = (
-            torch_dtype_from_precision(sync_precision)
-            if sync_precision is not None
-            else None
-        )
-
-    @classmethod
-    def from_placement(
-        cls,
-        rollout: DictConfig,
-        placement: ModelParallelComponentPlacement,
-        *,
-        rank: int,
-        sync_precision: int | str | None,
-        send_hf_weights: typing.Callable[..., None],
-    ) -> "ChannelWeightSyncer":
-        """Resolve RankMapper destination ranks and bind channel weight sync."""
-        rank_map = RankMapper.get_actor_rank_to_rollout_rank_map(placement)
-        raw_dst = instance_ids_to_entry_process_ranks(rank_map[rank], placement)
-        targets = raw_dst if placement.is_disaggregated else [raw_dst]
-        get_logger().info(f"Actor rank {rank} will send weights to {raw_dst}")
-        return cls(
-            send_hf_weights,
-            rollout.group_name,
-            targets,
-            use_cuda_ipc=not placement.is_disaggregated,
-            sync_precision=sync_precision,
-        )
-
-    def sync(
-        self,
-        state_dict: dict[str, "torch.Tensor"],
-        *,
-        version: int | None = None,
-    ) -> None:
-        del version
-        self._send_hf_weights(
-            state_dict,
-            self._group_name,
-            self.targets,
-            use_cuda_ipc=self._use_cuda_ipc,
-            dtype=self._dtype,
-            rename_vlm_keys=True,
-        )
-
-    def close(self) -> None:
-        """Native scheduler channels close with the owning worker."""
-
-
-def create_rollout_weight_syncer(
-    rollout: DictConfig,
-    placement: ModelParallelComponentPlacement,
-    *,
-    rank: int,
-    device: int,
-    bucket_size: int,
-    sync_precision: int | str | None,
-    param_names: list[str],
-    send_hf_weights: typing.Callable[..., None],
-) -> RolloutWeightSyncer:
-    """Create the actor-to-rollout weight syncer for the configured backend."""
-    rollout_backend = rollout.get("rollout_backend", None)
-
-    if rollout_backend == "vllm":
-        backend_type = (rollout.get("vllm") or {}).get("backend_type") or "engine"
-        # External vLLM HTTP servers run outside RLinf's worker runtime and
-        # receive weights through vLLM's native Weight Transfer Engine
-        # (disaggregated NCCL broadcast or collocated CUDA IPC).
-        if backend_type == "server":
-            from rlinf.workers.rollout.vllm.wte.fsdp import WteWeightSyncer
-
-            return WteWeightSyncer(
-                rollout.group_name,
-                placement,
-                rank=rank,
-                device=device,
-                bucket_size=bucket_size,
-                sync_precision=sync_precision,
-                param_names=param_names,
-            )
-        if backend_type != "engine":
-            raise ValueError(
-                f"Unsupported rollout.vllm.backend_type {backend_type!r}; "
-                "expected 'engine' or 'server'."
-            )
-        # In-process VLLMWorker embeds RLinf's executor and receives weight
-        # buckets over RLinf scheduler channels.
-        return ChannelWeightSyncer.from_placement(
-            rollout,
-            placement,
-            rank=rank,
-            sync_precision=sync_precision,
-            send_hf_weights=send_hf_weights,
-        )
-
-    if rollout_backend == "sglang":
-        # Both in-process and server-mode SGLang workers embed RLinf's weight
-        # receiver and synchronize weights over RLinf scheduler channels.
-        return ChannelWeightSyncer.from_placement(
-            rollout,
-            placement,
-            rank=rank,
-            sync_precision=sync_precision,
-            send_hf_weights=send_hf_weights,
-        )
-
-    raise ValueError(
-        f"Unsupported rollout_backend {rollout_backend!r} for FSDP weight sync; "
-        f"expected one of {SUPPORTED_LLM_ROLLOUT_BACKENDS}."
-    )
+    for _ in wait_fns:
+        err = results.get()
+        if err is not None:
+            raise err
 
 
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:

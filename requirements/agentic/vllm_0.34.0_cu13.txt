@@ -1,6 +1,6 @@
 # engine: vllm==0.34.0
 # vllm 0.34.0 on CUDA 13 (torch 2.14.0 cu130, driver >= 580).
-# Upstream vllm 0.34.0 publishes CUDA 13 wheels only; used for server mode + WTE.
+# Upstream vllm 0.34.0 publishes CUDA 13 wheels only; used for server mode with RLinf's native weight-sync plugin.
 -r vllm_0.34.0_common.txt
 
 PyNvVideoCodec==2.0.4

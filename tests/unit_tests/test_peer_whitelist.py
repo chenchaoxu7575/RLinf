@@ -197,10 +197,8 @@ class TestPeerWhitelistMiddleware:
         )
         assert handler_ran
 
-    def test_wte_peer_whitelist_tiers_owner_sender_and_remote_peers(self):
-        from types import SimpleNamespace
-
-        from rlinf.workers.rollout.vllm.process import WtePeerWhitelist
+    def test_vllm_peer_whitelist_restricts_control_and_weight_sync_to_loopback(self):
+        from rlinf.hybrid_engines.vllm.common.peer_whitelist import VLLMPeerWhitelist
 
         async def run(peer_ip: str, path: str) -> tuple[bool, int]:
             reached = False
@@ -224,25 +222,29 @@ class TestPeerWhitelistMiddleware:
                 "type": "http",
                 "path": path,
                 "client": (peer_ip, 40000),
-                "app": SimpleNamespace(
-                    state=SimpleNamespace(
-                        args=SimpleNamespace(
-                            host="10.0.0.1", rlinf_wte_sender_ip="10.0.0.2"
-                        )
-                    )
-                ),
             }
-            await WtePeerWhitelist(app)(scope, receive, send)
+            await VLLMPeerWhitelist(app)(scope, receive, send)
             status = next(
                 m["status"] for m in messages if m["type"] == "http.response.start"
             )
             return reached, status
 
-        assert asyncio.run(run("10.0.0.1", "/pause")) == (True, 200)
-        assert asyncio.run(run("10.0.0.2", "/update_weights")) == (True, 200)
-        assert asyncio.run(run("10.0.0.2", "/pause")) == (False, 403)
+        for path in (
+            "/pause",
+            "/resume",
+            "/weight_info",
+            "/init_weight_transfer_engine",
+            "/start_weight_update",
+            "/update_weights",
+            "/finish_weight_update",
+            "/shutdown_weight_transfer_engine",
+        ):
+            assert asyncio.run(run("127.0.0.1", path)) == (True, 200)
+            assert asyncio.run(run("::1", path)) == (True, 200)
+            assert asyncio.run(run("10.0.0.3", path)) == (False, 403)
+
         assert asyncio.run(run("10.0.0.3", "/v1/completions")) == (True, 200)
-        assert asyncio.run(run("10.0.0.3", "/update_weights")) == (False, 403)
+        assert asyncio.run(run("10.0.0.3", "/health")) == (True, 200)
 
 
 class TestControlPlaneUrl:

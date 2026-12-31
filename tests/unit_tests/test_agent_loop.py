@@ -617,22 +617,36 @@ def test_sglang_rollout_receives_before_actor_releases_weights(initial):
     runner.pause_mode = "retract"
     runner._sync_weights_for_instances(3, pause_generation=not initial)
 
-    calls = [
-        mock.call.actor.sync_model_to_rollout(),
-        mock.call.rollout.sync_model_from_actor(version=3),
-        mock.call.rollout.sync_model_from_actor().wait(),
-        mock.call.actor.del_reshard_state_dict(),
-        mock.call.actor.del_reshard_state_dict().wait(),
-    ]
+    all_calls = groups.mock_calls
     if not initial:
-        calls = [
+        assert all_calls[:2] == [
             mock.call.rollout.pause_generation("retract"),
             mock.call.rollout.pause_generation().wait(),
-            *calls,
+        ]
+        assert all_calls[-2:] == [
             mock.call.rollout.continue_generation(),
             mock.call.rollout.continue_generation().wait(),
         ]
-    assert groups.mock_calls == calls
+        sync_calls = all_calls[2:-2]
+    else:
+        sync_calls = all_calls
+    assert len(sync_calls) == 6
+    assert sync_calls[:2] == [
+        mock.call.actor.sync_model_to_rollout(),
+        mock.call.rollout.sync_model_from_actor(version=3),
+    ]
+    expected_waits = (
+        mock.call.actor.sync_model_to_rollout().wait(),
+        mock.call.rollout.sync_model_from_actor().wait(),
+    )
+    assert sync_calls[2:4] in (
+        list(expected_waits),
+        list(reversed(expected_waits)),
+    )
+    assert sync_calls[4:] == [
+        mock.call.actor.del_reshard_state_dict(),
+        mock.call.actor.del_reshard_state_dict().wait(),
+    ]
     assert runner._rollout_loaded_versions == {0: 3}
 
 
@@ -672,6 +686,7 @@ class TestVllmServerWeightSync:
             is_disaggregated=False,
             is_pipeline=False,
             rollout_num_model_instances=2,
+            rollout_nnodes_per_model_instance=1,
             actor_world_size=2,
         )
         groups = mock.MagicMock()
@@ -717,16 +732,28 @@ class TestVllmServerWeightSync:
                 runner.run()
         assert runner._rollout_loaded_versions == {0: 3, 1: 3}
         # Only the two weight update calls bypass failover and return failures
-        # to the runner. The injected exit must still wait for server shutdown.
-        assert groups.mock_calls == [
+        # to the runner. Both RPCs launch before their concurrent waits, and
+        # actor.del_reshard_state_dict() runs after both finish.
+        calls = groups.mock_calls
+        assert calls[:6] == [
             mock.call.servers.pause_generation("retract"),
             mock.call.servers.pause_generation().wait(),
             mock.call.actor.on_error(ErrorPolicy.RAISE),
             mock.call.actor.on_error().sync_model_to_rollout(version=3),
-            mock.call.actor.on_error().sync_model_to_rollout().wait(),
             mock.call.servers.on_error(ErrorPolicy.RAISE),
             mock.call.servers.on_error().sync_model_from_actor(version=3),
+        ]
+        expected_waits = (
+            mock.call.actor.on_error().sync_model_to_rollout().wait(),
             mock.call.servers.on_error().sync_model_from_actor().wait(),
+        )
+        assert calls[6:8] in (
+            list(expected_waits),
+            list(reversed(expected_waits)),
+        )
+        assert calls[8:] == [
+            mock.call.actor.del_reshard_state_dict(),
+            mock.call.actor.del_reshard_state_dict().wait(),
             mock.call.servers.continue_generation(),
             mock.call.servers.continue_generation().wait(),
             mock.call.buffer.set_loaded_versions({0: 3, 1: 3}),

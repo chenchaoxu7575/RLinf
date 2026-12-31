@@ -19,56 +19,10 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import torch
 
-if TYPE_CHECKING:
-    from rlinf.scheduler import Worker
-
-
-def receive_hf_weights(
-    worker: Worker,
-    actor_group_name: str,
-    actor_rank: int,
-    load_bucket: Callable[[dict], None],
-    *,
-    on_first_bucket: Callable[[], None] | None = None,
-) -> int | None:
-    """Receive named actor weight buckets and load them in order.
-
-    Prefetch the next bucket while loading the current one.
-    Returns the policy version when supplied by the actor. Legacy single-bucket
-    senders without ``bucket_length`` remain supported.
-    """
-    bucket = worker.recv(src_group_name=actor_group_name, src_rank=actor_rank)
-    count = int(bucket.pop("bucket_length", 1))
-    version = bucket.pop("weight_version", None)
-    if count < 1:
-        raise ValueError(f"Expected positive weight bucket count, got {count}")
-    first_error: Exception | None = None
-    if on_first_bucket is not None:
-        try:
-            on_first_bucket()
-        except Exception as exc:
-            first_error = exc
-    for index in range(count):
-        pending = (
-            worker.recv(
-                src_group_name=actor_group_name, src_rank=actor_rank, async_op=True
-            )
-            if index + 1 < count
-            else None
-        )
-        if first_error is None:
-            try:
-                load_bucket(bucket)
-            except Exception as exc:
-                first_error = exc
-        bucket = pending.wait() if pending is not None else None
-    if first_error is not None:
-        raise first_error
-    return int(version) if version is not None else None
+__all__ = ["SGLangWeightTarget"]
 
 
 class SGLangWeightTarget(torch.nn.Module):

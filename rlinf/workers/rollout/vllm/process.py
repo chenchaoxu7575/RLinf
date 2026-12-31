@@ -22,49 +22,28 @@ import signal
 import socket
 import threading
 import time
-from ipaddress import ip_address
-from typing import TYPE_CHECKING
+from ipaddress import IPv4Address, IPv6Address, ip_address
+from typing import Any
 
 import psutil
 import requests
 
 from rlinf.utils.http_client import no_proxy_env
-from rlinf.workers.rollout.peer_whitelist import PeerWhitelistMiddleware
-
-if TYPE_CHECKING:
-    from starlette.types import ASGIApp, Receive, Scope, Send
 
 
-class WtePeerWhitelist:
-    """Allow remote weight updates only from this instance's assigned actor node."""
+def _format_http_authority(address: IPv4Address | IPv6Address) -> str:
+    return f"[{address}]" if address.version == 6 else str(address)
 
-    def __init__(self, app: ASGIApp) -> None:
-        self._local = app
-        inference = {"/v1/completions"}
-        self._inference = PeerWhitelistMiddleware(app, allowed_paths=inference)
-        self._sender = PeerWhitelistMiddleware(
-            app,
-            allowed_paths=inference
-            | {
-                "/init_weight_transfer_engine",
-                "/start_weight_update",
-                "/update_weights",
-                "/finish_weight_update",
-                "/shutdown_weight_transfer_engine",
-            },
+
+def _resolve_control_address(
+    bind_address: IPv4Address | IPv6Address,
+) -> IPv4Address | IPv6Address:
+    """Return the local loopback address used to reach ``bind_address``."""
+    if bind_address.is_unspecified:
+        return (
+            ip_address("::1") if bind_address.version == 6 else ip_address("127.0.0.1")
         )
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        handler = self._inference
-        client = scope.get("client")
-        if scope["type"] == "http" and client:
-            args = scope["app"].state.args
-            if client[0] == args.host:
-                # The owner uses its bound node address for pause and version reads.
-                handler = self._local
-            elif client[0] == args.rlinf_wte_sender_ip:
-                handler = self._sender
-        await handler(scope, receive, send)
+    return bind_address
 
 
 def _watch_parent(parent_pid: int) -> None:
@@ -74,7 +53,7 @@ def _watch_parent(parent_pid: int) -> None:
     os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
-def _configure_server_env(backend: str, engine_keep_alive_s: int) -> None:
+def _configure_server_env(engine_keep_alive_s: int) -> None:
     # The frontend creates its own distributed group on the assigned GPU.
     for key in (
         "MASTER_ADDR",
@@ -88,20 +67,15 @@ def _configure_server_env(backend: str, engine_keep_alive_s: int) -> None:
         os.environ.pop(key, None)
     os.environ["VLLM_HTTP_TIMEOUT_KEEP_ALIVE"] = str(engine_keep_alive_s)
     os.environ["VLLM_SERVER_DEV_MODE"] = "1"
-    if backend == "ipc":
-        os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
-    else:
-        os.environ.pop("VLLM_ALLOW_INSECURE_SERIALIZATION", None)
+    os.environ.pop("VLLM_ALLOW_INSECURE_SERIALIZATION", None)
 
 
 def _run_vllm_server(
-    server_args: dict, parent_pid: int, engine_keep_alive_s: int
+    server_args: dict[str, Any], parent_pid: int, engine_keep_alive_s: int
 ) -> None:
     os.setpgrp()
     threading.Thread(target=_watch_parent, args=(parent_pid,), daemon=True).start()
-    _configure_server_env(
-        server_args["weight_transfer_config"]["backend"], engine_keep_alive_s
-    )
+    _configure_server_env(engine_keep_alive_s)
     with no_proxy_env():
         import uvloop
         from vllm.entrypoints.common.cli_args import (
@@ -124,22 +98,27 @@ def _run_vllm_server(
 
 
 class VLLMServerProcess:
-    """Own the local frontend, its engine processes and its control client."""
+    """Own the local frontend, its engine processes, and its loopback control client."""
 
     def __init__(
         self,
-        server_args: dict,
+        server_args: dict[str, Any],
         port: int,
         *,
         engine_keep_alive_s: int,
-        host: str = "127.0.0.1",
-    ):
-        address = ip_address(host)
-        self._server_args = dict(server_args, host=str(address), port=port)
+        bind_host: str = "127.0.0.1",
+        advertise_host: str | None = None,
+    ) -> None:
+        bind_address = ip_address(bind_host)
+        advertise_address = (
+            ip_address(advertise_host) if advertise_host is not None else bind_address
+        )
+        control_address = _resolve_control_address(bind_address)
+        self._server_args = dict(server_args, host=str(bind_address), port=port)
         self._engine_keep_alive_s = engine_keep_alive_s
-        self._family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-        authority = f"[{address}]" if address.version == 6 else str(address)
-        self.base_url = f"http://{authority}:{port}"
+        self._family = socket.AF_INET6 if bind_address.version == 6 else socket.AF_INET
+        self.base_url = f"http://{_format_http_authority(advertise_address)}:{port}"
+        self.control_url = f"http://{_format_http_authority(control_address)}:{port}"
         self._http = requests.Session()
         self._http.trust_env = False
         self._proc: mp.Process | None = None
@@ -185,32 +164,87 @@ class VLLMServerProcess:
         if proc is None or not proc.is_alive():
             return False
         try:
-            if self._http.get(f"{self.base_url}/health", timeout=2).status_code != 200:
+            if (
+                self._http.get(f"{self.control_url}/health", timeout=2).status_code
+                != 200
+            ):
                 return False
         except requests.RequestException:
             return False
-        # Never send IPC handles to a different process that won the port race.
-        for conn in psutil.net_connections(kind="tcp"):
-            if (
-                conn.status == psutil.CONN_LISTEN
-                and conn.laddr == (self._server_args["host"], self._server_args["port"])
-                and conn.pid is not None
-            ):
-                try:
-                    return os.getpgid(conn.pid) == proc.pid
-                except (ProcessLookupError, PermissionError):
-                    return False
+        # Never send control commands to an unrelated process that won the port race.
+        target = (self._server_args["host"], self._server_args["port"])
+        try:
+            leader = psutil.Process(proc.pid)
+            members = [leader, *leader.children(recursive=True)]
+        except psutil.Error:
+            return False
+        for member in members:
+            try:
+                if os.getpgid(member.pid) != proc.pid:
+                    continue
+                for conn in member.net_connections(kind="tcp"):
+                    if conn.status == psutil.CONN_LISTEN and conn.laddr == target:
+                        return True
+            except (psutil.Error, ProcessLookupError, PermissionError):
+                continue
         return False
 
     def control(self, path: str, **params: str) -> None:
         """Pause or resume the local generation scheduler."""
         self._http.post(
-            self.base_url + path, params=params, timeout=120
+            self.control_url + path, params=params, timeout=120
         ).raise_for_status()
 
-    def weight_info(self) -> dict:
+    def init_weight_sync(
+        self,
+        init_info: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Initialize the RLinf weight-sync engine on every TP/PP worker."""
+        self._http.post(
+            f"{self.control_url}/init_weight_transfer_engine",
+            json={"init_info": init_info},
+            timeout=timeout,
+        ).raise_for_status()
+
+    def run_weight_update(
+        self,
+        update_info: dict[str, Any],
+        *,
+        weight_version: str,
+        timeout: float | None = None,
+    ) -> None:
+        """Execute vLLM's start -> update -> finish weight-update lifecycle."""
+        self._http.post(
+            f"{self.control_url}/start_weight_update",
+            json={},
+            timeout=timeout,
+        ).raise_for_status()
+        # GPUWorker.update_weights ends the active session internally on error,
+        # so let failures propagate directly without calling /finish_weight_update.
+        self._http.post(
+            f"{self.control_url}/update_weights",
+            json={"update_info": update_info},
+            timeout=timeout,
+        ).raise_for_status()
+        self._http.post(
+            f"{self.control_url}/finish_weight_update",
+            json={"weight_version": weight_version},
+            timeout=timeout,
+        ).raise_for_status()
+
+    def shutdown_weight_sync(self, *, timeout: float | None = 10.0) -> None:
+        """Unregister child RLinf sync workers and release their connections."""
+        self._http.post(
+            f"{self.control_url}/shutdown_weight_transfer_engine",
+            json={},
+            timeout=timeout,
+        ).raise_for_status()
+
+    def weight_info(self) -> dict[str, Any]:
         """Read the version actually loaded on this server."""
-        response = self._http.get(f"{self.base_url}/weight_info", timeout=10)
+        response = self._http.get(f"{self.control_url}/weight_info", timeout=10)
         response.raise_for_status()
         return response.json()
 
@@ -221,14 +255,14 @@ class VLLMServerProcess:
             if proc is not None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     # The child may still be starting, before os.setpgrp().
                     if proc.is_alive():
                         proc.terminate()
                 proc.join(timeout=10)
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     if proc.is_alive():
                         proc.kill()
                 proc.join(timeout=5)

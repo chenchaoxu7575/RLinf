@@ -39,8 +39,11 @@ synchronous Search-R1 configuration, these are the lines that change:
 
 The ``reward`` entry is there because ``component_placement`` always expects
 one; Search-R1 computes its rewards inside the agent loop and launches no
-reward worker. A configuration that misses one of these requirements is
-rejected when the configuration is validated, before any worker starts.
+reward worker. SGLang works directly with the block above; vLLM ``server``
+mode also requires ``session_server.enable: True`` and an FSDP actor (see
+:doc:`Session Server <session_server>`). A configuration that misses one of
+these requirements is rejected when the configuration is validated, before any
+worker starts.
 
 Everything else has a default. The settings below are the ones you are most
 likely to touch; the rest of the page explains when.

@@ -47,6 +47,7 @@ from rlinf.workers.rollout.utils import (
     MetaInfoStatsCollector,
     RunningStatusManager,
     print_sglang_outputs,
+    wait_weight_sync_handles,
 )
 
 if TYPE_CHECKING:
@@ -1172,6 +1173,7 @@ class SGLangWorker(Worker):
         cls, actor: Any, rollout_target: Any, version: int
     ) -> None:
         """Run RLinf's concurrent actor-send / rollout-receive handshake."""
-        actor.sync_model_to_rollout()
-        rollout_target.sync_model_from_actor(version=version).wait()
+        actor_handle = actor.sync_model_to_rollout()
+        rollout_handle = rollout_target.sync_model_from_actor(version=version)
+        wait_weight_sync_handles(actor_handle, rollout_handle)
         actor.del_reshard_state_dict().wait()

@@ -233,15 +233,23 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **Launch (Single-Node 8×GPU FSDP + Session Server)**
 
-      On CUDA 13, install vLLM 0.34.0 with ``rlinf install agentic --engine vllm --vllm 0.34.0`` and follow the download step in the **Qwen2.5-3B** tab.
-
-      The vLLM config ``train_qwen2.5_fsdp_async_vllm.yaml`` inherits from the SGLang base config ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` in the same directory. Both configs place the FSDP2 actor on GPUs 0–3 and four rollout servers on GPUs 4–7.
-
-      In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
+      To run asynchronously on a single 8-GPU node without multi-node Ray setup (FSDP2 actor on GPUs 0–3, four rollout servers on GPUs 4–7), complete the Install and Download steps in the **Qwen2.5-3B** tab and launch ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``:
 
       .. code-block:: bash
 
-         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
+         rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr=localhost:8000
+
+      To run the same 8-GPU layout with vLLM 0.34.0 on CUDA 13, install vLLM with ``rlinf install agentic --engine vllm --vllm 0.34.0`` and launch ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml``:
+
+      .. code-block:: bash
+
+         rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr=localhost:8000
 
       See :doc:`Session Server </rst_source/guides/session_server>` for backend capabilities, multi-node security notes, and routing options.
 

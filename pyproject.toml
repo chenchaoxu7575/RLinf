@@ -87,6 +87,9 @@ Documentation = "https://rlinf.readthedocs.io/"
 [project.scripts]
 rlinf = "rlinf.cli:main"
 
+[project.entry-points."vllm.general_plugins"]
+rlinf_weight_sync = "rlinf.hybrid_engines.vllm.common.weight_sync:register_weight_sync_plugin"
+
 [project.optional-dependencies]
 agentic = [
     "numpy==2.2",

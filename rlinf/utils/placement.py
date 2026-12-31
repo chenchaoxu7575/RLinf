@@ -708,8 +708,7 @@ class ModelParallelComponentPlacement(ComponentPlacement):
         )
         self._rollout_layout = _derive_rollout_node_layout(
             self._rollout_gpu_groups,
-            self.rollout_tp_size
-            * self._config.rollout.get("pipeline_parallel_size", 1),
+            self.rollout_tp_size * self.rollout_pp_size,
         )
 
     def _generate_placements(self):
@@ -975,10 +974,7 @@ class ModelParallelComponentPlacement(ComponentPlacement):
     def rollout_num_model_instances(self) -> int:
         # Number of model replicas (not sglang's dp_size, which counts
         # attention-DP groups inside one instance).
-        return self._rollout_num_gpus // (
-            self._config.rollout.get("tensor_parallel_size", 1)
-            * self._config.rollout.get("pipeline_parallel_size", 1)
-        )
+        return self._rollout_num_gpus // (self.rollout_tp_size * self.rollout_pp_size)
 
     @property
     def rollout_gpus_per_node(self) -> int:
@@ -1034,6 +1030,10 @@ class ModelParallelComponentPlacement(ComponentPlacement):
     @property
     def rollout_tp_size(self) -> int:
         return self._config.rollout.get("tensor_parallel_size", 1)
+
+    @property
+    def rollout_pp_size(self) -> int:
+        return self._config.rollout.get("pipeline_parallel_size", 1)
 
     @property
     def rollout_attn_tp_size(self) -> int:
@@ -1128,8 +1128,7 @@ class ModelParallelEvalComponentPlacement(ComponentPlacement):
         )
         self._rollout_layout = _derive_rollout_node_layout(
             self._rollout_gpu_groups,
-            self.rollout_tp_size
-            * self._config.rollout.get("pipeline_parallel_size", 1),
+            self.rollout_tp_size * self.rollout_pp_size,
         )
         # Cross-node layouts need a backend that actually injects the
         # multi-node parameters (single whitelist).

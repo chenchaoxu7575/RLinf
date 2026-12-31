@@ -275,7 +275,7 @@ class VLLMSessionBackend(AgenticSessionBackend):
         *,
         placement_factory: Callable[[], ModelParallelComponentPlacement],
     ) -> None:
-        """Require direct text sessions and the FSDP actor that implements WTE."""
+        """Require direct text sessions and an FSDP actor for vLLM server weight sync."""
         del placement_factory
         if OmegaConf.select(cfg, "rollout.vllm.backend_type") != "server":
             raise ValueError(

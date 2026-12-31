@@ -33,12 +33,6 @@ Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buf
 
 Agentic 任务启动校验要求开启异步模式（``runner.async_mode: true``）、HTTP 传输（``session_server.transport: http``）、server 模式推理后端（``backend_type: server``）、``retract`` 或 ``in_place`` 暂停模式，且关闭自动调度。
 
-SGLang 会话需要使用停止字符串或设置最少生成 token 数时，请开启 ``rollout.detokenize: true``。关闭反分词后，SGLang 会话会忽略配置中的 ``min_new_tokens``，并拒绝在单轮请求中将其设为正数。此时可用 ``stop_token_ids`` 指定停止条件。
-
-托管的 vLLM 服务始终启用分词器。即使设置 ``rollout.detokenize: false``，配置中的 ``stop`` 和 ``min_new_tokens`` 仍然生效。
-
-vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更新后会继续使用旧权重计算的 KV 缓存。如需重新计算，请使用 ``retract``。
-
 后端支持
 ~~~~~~~~
 
@@ -62,11 +56,17 @@ vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更�
      - 共享 SGLang Router（``rollout.router.enable: true``）
      - 直连推理服务地址（``rollout.router.enable: false``）
    * - **部署与权重同步**
-     - 训推分离；RLinf P2P 权重同步
-     - 训推分离（NCCL WTE）或单机 TP=PP=1 共置（CUDA IPC WTE）；单个实例须位于同一节点内
+     - 训推分离；RLinf 权重同步
+     - 训推分离或共置（须设 ``actor.enable_offload: false``）；RLinf 原生权重同步插件；单个实例须位于同一节点内
    * - **Rollout logprob**
      - 完整支持，包括 ``topk_log_probs``
-     - 须设 ``topk_log_probs: 0``；策略温度为 ``1.0`` 时可逐轮覆盖采样参数，其余 ``[0.01, 2]`` 取值须保持温度一致且关闭截断、惩罚与 token 屏蔽
+     - 须设 ``topk_log_probs: 0``；policy 采样温度为 ``1.0`` 时可逐轮覆盖采样参数，其余 ``[0.01, 2]`` 取值须保持温度一致且关闭截断、惩罚与 token 屏蔽
+
+SGLang 会话使用停止字符串或正数 ``min_new_tokens`` 时须开启 ``rollout.detokenize: true``\ （关闭反分词时改用 ``stop_token_ids``）。托管的 vLLM 服务始终启用分词器，不受 ``rollout.detokenize`` 影响。
+
+.. warning::
+
+   vLLM 使用 ``rollout.pause_mode: in_place`` 时，在途请求在权重更新后会继续使用旧权重计算的 KV 缓存。如需用新权重重新计算 KV，请使用 ``rollout.pause_mode: retract``。
 
 示例：Search-R1
 ~~~~~~~~~~~~~~~
@@ -91,13 +91,14 @@ vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更�
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-在 CUDA 13 上使用 vLLM 0.34.0 时，``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 从上述基础配置 ``train_qwen2.5_fsdp_async_session_server.yaml`` 继承 GPU 分配、模型和数据路径以及检索服务地址。
-
-先在基础配置中将 ``rollout.model.model_path`` 和 ``data.train_data_paths`` 里的 ``/path/to/...`` 占位符分别替换为模型目录和训练文件路径。将 ``tools.search.server_addr`` 设为检索服务地址（如 ``localhost:8000``），再启动训练。
+在 CUDA 13 上改用 vLLM 0.34.0 时，使用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 与相同的 8 卡布局和命令行覆盖即可启动：
 
 .. code-block:: bash
 
-   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm
+   rlinf train searchr1/train_qwen2.5_fsdp_async_vllm \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+     tools.search.server_addr=localhost:8000
 
 工作原理
 --------
@@ -128,11 +129,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 4. **组装训练样本：** 整组完成后元数据发往 Buffer Worker；交付时 Actor 按引用拉取 payload 并组装训练序列。
 
-暂停、恢复与权重同步等控制调用不经过 Router，由 Rollout Worker 协调暂停窗口，权重直接从 Actor 同步到各推理引擎。
-
-vLLM 训推分离时，RLinf 按完整的 Rollout 实例分配发送任务，每个实例由一个 FSDP Actor rank 负责。每个发送端建立独立的 NCCL 通信组，把全部权重逐桶广播给所负责实例的所有模型 rank。所有 FSDP rank 都参与权重聚合和错误检查，包括没有分到实例的 rank。
-
-例如，2 个 Actor rank 更新 3 个 TP=2 的实例时，Actor 0 负责实例 0 和 1，Actor 1 同时更新实例 2。每个实例的两个 TP rank 接收同一次广播。只有一个实例时，仍由 Actor 0 发送。
+暂停、恢复与权重同步等控制调用不经过 Router，由 Rollout Worker 协调暂停窗口，权重通过 RLinf 传输层在配对的 Actor rank 与推理 rank 之间直接同步（vLLM 侧通过 RLinf 原生权重同步插件接收）。
 
 .. note::
 
@@ -228,15 +225,13 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 
 - **网络访问控制（SGLang）：** Rollout 引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403（回环地址不受限）。
 
-- **网络访问控制（vLLM）：** 单机只监听回环地址，多机 NCCL 部署时各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限，暂停或恢复生成、查询权重版本仅限本机操作。所有远端主机都能访问 ``/v1/completions``，每个服务只接受负责该实例的 Actor rank 所在节点发来的远程权重更新。
+- **网络访问控制（vLLM）：** 单机只监听回环地址（``127.0.0.1``）；多机监听 ``0.0.0.0`` 并对外通告本机 Ray 节点 IP，供跨节点 session server 访问 ``/v1/completions`` 与 ``/health``。其余暂停、恢复与权重同步控制接口在非本机请求时统一返回 HTTP 403，仅限本机回环调用。
 
 - **空闲连接保活：** 客户端必须先于服务端关闭空闲连接；配置校验会检查 ``keep_alive_s`` 与 ``engine_keep_alive_s``，通常保持默认值即可。
 
 .. warning::
 
    执行 ``ray start`` 与启动 ``train.py`` 的两个 shell 中必须设置相同的 ``NCCL_IB_HCA``，因为 RLinf 会把 ``train.py`` 的环境变量同步到各 Worker。
-
-   启用 vLLM 权重传输时请在隔离网络的可信主机上运行：权重传输会开启 vLLM 开发接口，CUDA IPC 会接收序列化 Python 对象，且对端 IP 过滤按主机粒度授权。
 
 监控与配置参考
 --------------

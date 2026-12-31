@@ -21,16 +21,16 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import Cluster, ErrorPolicy, Worker, WorkerGroup
-from rlinf.scheduler.manager import ConnectionManager, WorkerAddress, WorkerManager
+from rlinf.scheduler.manager import ConnectionManager
 from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.precision import torch_dtype_from_precision
-from rlinf.workers.rollout.utils import RankMapper
+from rlinf.workers.rollout.utils import RankMapper, wait_weight_sync_handles
 from rlinf.workers.rollout.vllm.process import VLLMServerProcess
 
 
 class VLLMServerWorker(Worker):
-    """Own one vLLM instance and control generation during weight updates."""
+    """Own one vLLM instance and coordinate generation and RLinf weight sync."""
 
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement
@@ -40,7 +40,7 @@ class VLLMServerWorker(Worker):
         self._cfg = cfg
         self._process: VLLMServerProcess | None = None
 
-    def _build_server_args(self) -> dict:
+    def _build_server_args(self) -> dict[str, Any]:
         rollout = self._cfg.rollout
         cfg = rollout.vllm
         dtype = torch_dtype_from_precision(rollout.model.precision)
@@ -48,7 +48,7 @@ class VLLMServerWorker(Worker):
         temperature = OmegaConf.select(
             self._cfg, "algorithm.sampling_params.temperature", default=1.0
         )
-        args = {
+        args: dict[str, Any] = {
             "model": rollout.model.model_path,
             "trust_remote_code": rollout.model.trust_remote_code,
             "dtype": str(dtype).removeprefix("torch.") if dtype else "auto",
@@ -69,9 +69,7 @@ class VLLMServerWorker(Worker):
             "enable_prefix_caching": cfg.enable_prefix_caching
             and rollout.get("pause_mode") != "in_place",
             "attention_backend": cfg.attention_backend,
-            "weight_transfer_config": {
-                "backend": "nccl" if self._placement.is_disaggregated else "ipc"
-            },
+            "weight_transfer_config": {"backend": "rlinf"},
         }
         if rollout.get("max_running_requests") is not None:
             args["max_num_seqs"] = rollout.max_running_requests
@@ -84,31 +82,56 @@ class VLLMServerWorker(Worker):
                 args[name] = cfg[name]
         return args
 
+    def _build_weight_sync_init_info(self) -> dict[str, Any]:
+        instance_id = self._placement.rollout_model_instance_id(self._rank)
+        ranks_per_instance = self._placement.rollout_gpus_per_process
+        rollout_to_actor = RankMapper.get_rollout_rank_to_actor_rank_map(
+            self._placement
+        )
+        worker_to_actor_rank = [
+            rollout_to_actor[(instance_id, worker_rank)]
+            for worker_rank in range(ranks_per_instance)
+        ]
+        validate_first_sync = bool(
+            self._cfg.rollout.get("validate_weight_first_sync", False)
+            and self._cfg.runner.get("resume_dir") is None
+        )
+        return {
+            "parent_group_name": self.worker_address.root_group_name,
+            "parent_ranks": list(self.worker_address.rank_path),
+            "actor_group_name": self._cfg.actor.group_name,
+            "is_collocated": self._placement.is_collocated,
+            "worker_to_actor_rank": worker_to_actor_rank,
+            "validate_weight_first_sync": validate_first_sync,
+        }
+
     def init_worker(self) -> None:
-        """Register the endpoint only after the server is ready."""
+        """Start vLLM, initialize RLinf weight sync workers, and publish the URL."""
         if self._process is not None:
             raise RuntimeError("vLLM is already running")
-        host = "127.0.0.1"
         args = self._build_server_args()
-        if self._placement.is_disaggregated and Cluster().num_nodes > 1:
-            # Worker groups register at launch, before model initialization.
-            instance = self._placement.rollout_model_instance_id(self._rank)
-            senders = RankMapper.get_rollout_instance_to_actor_rank_map(self._placement)
-            sender = WorkerAddress(self._cfg.actor.group_name, senders[instance])
-            info = WorkerManager.get_proxy().get_worker_info(sender)
-            if info is None:
-                raise RuntimeError(f"No WTE sender registered for {sender.get_name()}")
-            host = self.worker_info.node_ip
-            args["rlinf_wte_sender_ip"] = info.node_ip
-            args["middleware"] = ["rlinf.workers.rollout.vllm.process.WtePeerWhitelist"]
+        if Cluster().num_nodes > 1:
+            bind_host = "0.0.0.0"
+            advertise_host = self.worker_info.node_ip
+            args["middleware"] = [
+                "rlinf.hybrid_engines.vllm.common.peer_whitelist.VLLMPeerWhitelist"
+            ]
+        else:
+            bind_host = "127.0.0.1"
+            advertise_host = "127.0.0.1"
         self._process = VLLMServerProcess(
             args,
             self.acquire_free_port(),
-            host=host,
+            bind_host=bind_host,
+            advertise_host=advertise_host,
             engine_keep_alive_s=self._cfg.session_server.engine_keep_alive_s,
         )
         try:
             self._process.start()
+            self._process.init_weight_sync(
+                self._build_weight_sync_init_info(),
+                timeout=Cluster.get_collective_timeout().total_seconds(),
+            )
             ConnectionManager.get_proxy().register_http_endpoint(
                 self.worker_address.get_name(), self.get_server_url()
             )
@@ -126,7 +149,7 @@ class VLLMServerWorker(Worker):
         return self._process
 
     def get_server_url(self) -> str:
-        """Return the same endpoint for inference and weight transfer."""
+        """Return the advertised HTTP endpoint for inference sessions."""
         return self._server.base_url
 
     def is_healthy(self) -> bool:
@@ -142,7 +165,12 @@ class VLLMServerWorker(Worker):
         )
 
     def sync_model_from_actor(self, *, version: int) -> None:
-        """WTE pushes directly to the engine. Verify its commit before resuming."""
+        """Receive actor weights through the RLinf plugin and verify version commit."""
+        self._server.run_weight_update(
+            {"expected_version": version},
+            weight_version=str(version),
+            timeout=Cluster.get_collective_timeout().total_seconds(),
+        )
         loaded = self.get_weight_version()
         if loaded != version:
             raise RuntimeError(
@@ -162,10 +190,17 @@ class VLLMServerWorker(Worker):
         self._server.control("/resume")
 
     def stop(self) -> None:
-        """Release the process group, including any partially updated receiver."""
+        """Shut down the RLinf sync plugin, unregister the URL, and stop vLLM."""
         if self._process is not None:
             process, self._process = self._process, None
             try:
+                if process.is_alive():
+                    try:
+                        process.shutdown_weight_sync(timeout=5.0)
+                    except Exception as exc:
+                        self.log_warning(
+                            f"Failed to shut down vLLM weight sync before exit: {exc}"
+                        )
                 ConnectionManager.get_proxy().unregister_http_endpoint(
                     self.worker_address.get_name(), expected_url=process.base_url
                 )
@@ -182,10 +217,14 @@ class VLLMServerWorker(Worker):
     def validate_runner_placement(
         cls, placement: ModelParallelComponentPlacement
     ) -> None:
-        """Allow disaggregated or single-node collocated vLLM placement."""
+        """Allow disaggregated or collocated single-node-instance vLLM placement."""
         assert placement.is_disaggregated or placement.is_collocated, (
             "AsyncAgentRunner: vLLM supports only disaggregated or "
-            f"single-node collocated placement, got {placement.placement_mode}."
+            f"collocated placement, got {placement.placement_mode}."
+        )
+        assert placement.rollout_nnodes_per_model_instance == 1, (
+            "AsyncAgentRunner: each vLLM server instance must fit on a single node, "
+            f"got {placement.rollout_nnodes_per_model_instance} nodes per instance."
         )
 
     @classmethod
@@ -195,15 +234,14 @@ class VLLMServerWorker(Worker):
         placement: ModelParallelComponentPlacement,
         cluster: Cluster,
     ) -> None:
-        """Allow disaggregated NCCL or single-node 1:1 collocated IPC."""
+        """Validate placement and offload constraints for async vLLM servers."""
+        del cluster
+        if placement.rollout_nnodes_per_model_instance != 1:
+            raise ValueError(
+                "Each vLLM server instance must fit on a single node; got "
+                f"{placement.rollout_nnodes_per_model_instance} nodes per instance."
+            )
         if placement.is_collocated:
-            if (
-                cluster.num_nodes != 1
-                or placement.rollout_num_model_instances != placement.actor_world_size
-            ):
-                raise ValueError(
-                    "vLLM IPC requires one node and one server per actor rank (TP=PP=1)."
-                )
             if OmegaConf.select(cfg, "actor.enable_offload", default=False):
                 raise ValueError(
                     "Collocated async vLLM keeps the actor and vLLM resident "
@@ -211,9 +249,8 @@ class VLLMServerWorker(Worker):
                 )
         elif not placement.is_disaggregated:
             raise ValueError(
-                "Async agent training requires the actor and the rollout "
-                "to be deployed on separate GPUs (disaggregated placement); "
-                "the current placement mode is "
+                "Async agent training with vLLM supports disaggregated or "
+                "collocated placement; the current placement mode is "
                 f"{placement.placement_mode.name}."
             )
         if cfg.rollout.get("pause_mode") == "in_place":
@@ -226,20 +263,25 @@ class VLLMServerWorker(Worker):
 
     @classmethod
     def pause_before_initial_sync(cls) -> bool:
-        """vLLM requires a pause before the initial WTE weight transfer."""
+        """vLLM requires a pause before the initial weight transfer."""
         return True
 
     @classmethod
     def sync_weights_from_actor(
         cls, actor: Any, rollout_target: Any, version: int
     ) -> None:
-        """Push weights directly through WTE, then verify the committed version."""
-        # A partially applied update cannot be retried safely. Return failures
-        # to the runner so it can stop the managed servers before Ray exits.
-        actor.on_error(ErrorPolicy.RAISE).sync_model_to_rollout(version=version).wait()
-        rollout_target.on_error(ErrorPolicy.RAISE).sync_model_from_actor(
+        """Run RLinf's concurrent actor-send and vLLM-receive handshake."""
+        # Start actor send and rollout receive concurrently so RLinf's lazy
+        # connection handshake and bucket streaming never deadlock. Wait on
+        # both handles concurrently so a failure on either side surfaces fast.
+        actor_handle = actor.on_error(ErrorPolicy.RAISE).sync_model_to_rollout(
             version=version
-        ).wait()
+        )
+        rollout_handle = rollout_target.on_error(
+            ErrorPolicy.RAISE
+        ).sync_model_from_actor(version=version)
+        wait_weight_sync_handles(actor_handle, rollout_handle)
+        actor.del_reshard_state_dict().wait()
 
 
 def connect_session_server(
